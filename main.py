@@ -56,7 +56,7 @@ import pdfplumber
 from typing import Annotated
 
 app = FastAPI()
-class class Transaction(BaseModel):
+class  Transaction(BaseModel):
     txn_date:date
     description_raw:str
     description_clean:str
@@ -68,7 +68,7 @@ class class Transaction(BaseModel):
     confience: float = 0.0
 
 
-class class AnalysisResult(BaseModel):
+class AnalysisResult(BaseModel):
     period:Dict[str,str]
     transactions_count:int
     income_profile:Dict[str,Any]
@@ -132,7 +132,7 @@ def parse_transactions_from_lines(lines:List[str]) -> List[Transaction]:
             continue
 
         date_raw = m.group("date")
-        desc = m.group("desc")
+        desc_raw = m.group("desc")
         amount_raw = m.group("amount")
         balance_raw = m.group("balance")
 
@@ -144,7 +144,7 @@ def parse_transactions_from_lines(lines:List[str]) -> List[Transaction]:
             except ValueError:
                 pass 
 
-             if dt is None:
+            if dt is None:
                 continue
         amount = parse_money(amount_raw)
         balance = parse_money(balance_raw)
@@ -153,8 +153,8 @@ def parse_transactions_from_lines(lines:List[str]) -> List[Transaction]:
 
         txns.append(Transaction(
             txn_date = dt,
-            description_raw = desc,
-            description_clean = clean_description(desc),
+            description_raw = desc_raw,
+            description_clean = clean_description(desc_raw),
             amount = amount,
             balance = balance
 
@@ -164,6 +164,41 @@ def parse_transactions_from_lines(lines:List[str]) -> List[Transaction]:
     return txns
 
 
+RULES = {
+    "income_salary":[
+        r"\bsalary\b",r"\bpayroll\b",r"\bwage\b",r"\bremuneration\b",r"\bpay\s?run\b"
+    ],
+    "rent":[
+        r"\brent\b",r"\brental\b",r"\blandlord\b",r"\bestate\b",r"\bproperty\b"
+    ],
+    "utilities":[
+        r"\beskom\b",r"\bmunicipality\b",r"\bwater\b",r"\belectricity\b",r"\bcity of\b",r"\brates\b"
+    ],
+     "airtime_data":[
+        r"\bmtn\b",r"\bvodacom\b",r"\btelkom\b",r"\bcell\s?c\b",r"\bairtime\b",r"\bdata\b",r"\bbundle\b",r"\bprepaid\b"
+    ],
+     "gambling":[
+        r"\bbetway\b",r"\bhollywoodbets\b",r"\bsportingbet\b",r"\bsupabets\b",r"\beasybet\b",r"\bbetting\b",r"\blotto\b",r"\bworld sports betting\b"
+    ],
+    "nsf":[
+        r"\bnsf\b",r"\binsufficient\b",r"\breturned debit\b",r"\bunpaid\b"
+    ]
+
+}
+
+def matches_any(patterns: List[str], text:str)-> bool:
+    return any(re.search(p,text) for p in patterns)
+
+
+
+def month_key(dt:date)->str:
+    return f"{dt.year:04d}-{dt.year:02d}"
+
+def group_by_month(txns:List[Transaction])-> Dict[str, List[Transaction]]:
+    out: Dict[str, List[Transaction]] = {}
+    for t in txns:
+        out.setdefault(month_key(t.txn_date),[]).append(t)
+        return out
 
 
 
