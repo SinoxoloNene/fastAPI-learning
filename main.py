@@ -1,82 +1,50 @@
-from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel
-app = FastAPI()
-
-# @app.get("/")
-# def root():
-#     return {"Hello":"World"}
-
-# users =[]
-
-# class User(BaseModel):
-#     id: int
-#     name: str
-#     email: str
-
-
-# @app.get("/users")
-# def get_users():
-#     return users
-    
-# @app.get("/users/{user_id}")
-# def get_user(user_id: int):
-#     for user in users:
-#         if user.id == user_id:
-#             return user
-#     raise HTTPException(status_code=404, detail="User not found")
-
-# @app.post("/users")
-# def create_user(user: User):
-#     users.append(user)
-#     return user
-    
-# @app.put("/users/{user_id}")
-# def update_user(user_id: int, updated_user: User):
-#     for index, user in enumerate(users):
-#         if user.id == user_id:
-#             users[index] = updated_user
-#             return updated_user
-#     raise HTTPException(status_code=404, detail="User not found")
-
-# @app.delete("/users/{user_id}")
-# def delete_user(user_id: int):
-#     for index, user in enumerate(users):
-#         if user.id == user_id:
-#             users.pop(index)
-#             return {"message": "User deleted"}
-#     raise HTTPException(status_code=404, detail="User not found")
-
-
 from fastapi import FastAPI, UploadFile, File, HTTPException
 from pydantic import BaseModel
 from datetime import datetime, date
 import re
 import pdfplumber
-
+from fastapi.responses import StreamingResponse
+import io
 from typing import Annotated
+from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle
+from reportlab.lib import colors
+from reportlab.lib.styles import getSampleStyleSheet
+from fastapi import FastAPI, UploadFile, File, HTTPException
+from pydantic import BaseModel
+from typing import Any, Dict, List, Optional
+from datetime import datetime, date
+import pdfplumber
 
-app = FastAPI()
-class  Transaction(BaseModel):
-    txn_date:date
-    description_raw:str
-    description_clean:str
+
+
+app = FastAPI(title="Bank Statement Analyzer (Improved)")
+#app = FastAPI()
+
+# -----------------------------
+# Models
+# -----------------------------
+class Transaction(BaseModel):
+    txn_date: date
+    description_raw: str
+    description_clean: str
     amount: float
     balance: Optional[float] = None
     category: Optional[str] = None
-    sub_category: Optional[str] = None
+    subcategory: Optional[str] = None
     tags: List[str] = []
-    confience: float = 0.0
+    confidence: float = 0.0
 
 
 class AnalysisResult(BaseModel):
-    period:Dict[str,str]
-    transactions_count:int
-    income_profile:Dict[str,Any]
-    expense_profile: Dict[str,Any]
-    risk_indicators: Dict[str,Any]
-    scores: Dict[str,Any]
+    period: Dict[str, str]
+    transactions_count: int
+    income_profile: Dict[str, Any]
+    expense_profile: Dict[str, Any]
+    risk_indicators: Dict[str, Any]
+    scores: Dict[str, Any]
     behaviour_summary: List[str]
-    categorized_transactions: Optional[List[Transaction]]
+    categorized_transactions: Optional[List[Transaction]] = None
+
 
 _CLEAN_RE = re.compile(r"[^a-z0-9\s]+")
 
@@ -105,10 +73,10 @@ def parse_money(value:str) -> Optional[float]:
         return None
 LINE_TXN_RE = re.compile(
     r"""
-    ^(?P<date>\d{2}[/-]\d{4})\s+
-    (?P<desc>.+?\s+
-    (?P<amount>[-]?\d[\d,.\s]*\d)\s+
-    (?P<balance>\d{2}[/[-]?\d[\d,.\s]*\d)\s+*$
+    ^(?P<date>\d{2}[/-]\d{2}[/-]\d{4})\s+
+    (?P<desc>.+?)\s+
+    (?P<amount>-?\d[\d,.\s]*\d)\s+
+    (?P<balance>-?\d[\d,.\s]*\d)\s*$
     """,
     re.VERBOSE
 )
@@ -203,13 +171,400 @@ def group_by_month(txns:List[Transaction])-> Dict[str, List[Transaction]]:
 
 
 
+# -----------------------------
+# Helpers
+# -----------------------------
+_CLEAN_RE = re.compile(r"[^a-z0-9\s]+")
 
-@app.post("/files/")
-async def create_file(file: Annotated[bytes, File()]):
-    return {"file_size": len(file)}
+def clean_description(s: str) -> str:
+    s = (s or "").lower().strip()
+    s = _CLEAN_RE.sub(" ", s)
+    return re.sub(r"\s+", " ", s).strip()
 
 
-@app.post("/uploadfile/")
-async def create_upload_file(file: UploadFile):
-    return {"filename": file.filename}
+def parse_money(value: str) -> Optional[float]:
+    if not value:
+        return None
+    v = value.replace(" ", "")
+    if "," in v and "." not in v:
+        v = v.replace(",", ".")
+    else:
+        v = v.replace(",", "")
+    try:
+        return float(v)
+    except:
+        return None
+
+
+# -----------------------------
+# PDF Extraction
+# -----------------------------
+def extract_lines(pdf_bytes: bytes) -> List[str]:
+    lines = []
+    with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
+        for page in pdf.pages:
+            text = page.extract_text() or ""
+            lines.extend([ln.strip() for ln in text.splitlines() if ln.strip()])
+    return lines
+
+
+# -----------------------------
+# Capitec Parser
+# -----------------------------
+CAPITEC_TXN_RE = re.compile(
+    r"""
+    (?P<date>\d{2}/\d{2}/\d{4})\s+
+    (?P<desc>.+?)\s+
+    (?P<category>[A-Za-z &]+)\s+
+    (?P<money_in>\d[\d,.]*)?\s*
+    (?P<money_out>\d[\d,.]*)?\s+
+    (?P<fee>\d[\d,.]*)?\s+
+    (?P<balance>-?\d[\d,.]*)
+    """,
+    re.VERBOSE
+)
+
+
+def parse_capitec(lines: List[str]) -> List[Transaction]:
+    txns = []
+
+    for ln in lines:
+        m = CAPITEC_TXN_RE.search(ln)
+        if not m:
+            continue
+
+        dt = datetime.strptime(m.group("date"), "%d/%m/%Y").date()
+        desc = m.group("desc")
+
+        money_in = parse_money(m.group("money_in"))
+        money_out = parse_money(m.group("money_out"))
+
+        if money_in:
+            amount = money_in
+        elif money_out:
+            amount = -abs(money_out)
+        else:
+            continue
+
+        balance = parse_money(m.group("balance"))
+
+        category = (m.group("category") or "").upper().replace(" ", "_")
+
+        txns.append(Transaction(
+            txn_date=dt,
+            description_raw=desc,
+            description_clean=clean_description(desc),
+            amount=amount,
+            balance=balance,
+            category="INCOME" if amount > 0 else "EXPENSE",
+            subcategory=category,
+            confidence=0.95
+        ))
+
+    txns.sort(key=lambda t: t.txn_date)
+    return txns
+
+
+# -----------------------------
+# Summary Extraction
+# -----------------------------
+def extract_summary(lines: List[str]) -> Dict[str, float]:
+    out = {}
+    for ln in lines:
+        if "Salary" in ln:
+            out["salary"] = parse_money(ln.split()[-1])
+        elif "Cash Deposit" in ln:
+            out["cash_deposit"] = parse_money(ln.split()[-1])
+    return out
+
+
+def extract_fees(lines: List[str]) -> float:
+    total = 0.0
+    for ln in lines:
+        if "Fee" in ln:
+            val = parse_money(ln.split()[-1])
+            if val:
+                total += abs(val)
+    return total
+
+
+# -----------------------------
+# Analysis
+# -----------------------------
+def detect_income(txns: List[Transaction]) -> Dict[str, Any]:
+    income = [t.amount for t in txns if t.amount > 0]
+    return {
+        "total_income": round(sum(income), 2),
+        "income_txn_count": len(income)
+    }
+
+
+def expense_breakdown(txns: List[Transaction]) -> Dict[str, float]:
+    out = {}
+    for t in txns:
+        if t.amount < 0:
+            out[t.subcategory] = out.get(t.subcategory, 0) + abs(t.amount)
+    return {k: round(v, 2) for k, v in out.items()}
+
+
+def behaviour(txns: List[Transaction], fees: float) -> List[str]:
+    s = []
+
+    income = sum(t.amount for t in txns if t.amount > 0)
+    expense = -sum(t.amount for t in txns if t.amount < 0)
+
+    if expense > income:
+        s.append("Spending exceeds income.")
+
+    if income and fees / income > 0.05:
+        s.append("High banking fees relative to income.")
+
+    cash = sum(abs(t.amount) for t in txns if t.subcategory == "CASH_WITHDRAWAL")
+    if expense and cash / expense > 0.5:
+        s.append("Heavy reliance on cash withdrawals.")
+
+    return s
+
+
+# -----------------------------
+# PDF Report Generator
+# -----------------------------
+
+
+
+# def generate_pdf_report(result: AnalysisResult, file_path: str):
+#     doc = SimpleDocTemplate(file_path)
+#     styles = getSampleStyleSheet()
+#     elements = []
+
+#     elements.append(Paragraph("Bank Statement Credit Report", styles['Title']))
+#     elements.append(Spacer(1, 12))
+
+#     # Period
+#     elements.append(Paragraph(f"Period: {result.period['from']} to {result.period['to']}", styles['Normal']))
+#     elements.append(Spacer(1, 12))
+
+#     # Income
+#     elements.append(Paragraph("Income Profile", styles['Heading2']))
+#     for k, v in result.income_profile.items():
+#         elements.append(Paragraph(f"{k}: {v}", styles['Normal']))
+
+#     elements.append(Spacer(1, 12))
+
+#     # Expenses
+#     elements.append(Paragraph("Expense Breakdown", styles['Heading2']))
+#     exp_data = [["Category", "Amount"]]
+#     for k, v in result.expense_profile.get("by_subcategory", {}).items():
+#         exp_data.append([k, f"R{v}"])
+
+#     table = Table(exp_data)
+#     table.setStyle(TableStyle([
+#         ('BACKGROUND', (0, 0), (-1, 0), colors.grey),
+#         ('TEXTCOLOR', (0, 0), (-1, 0), colors.whitesmoke),
+#         ('GRID', (0, 0), (-1, -1), 1, colors.black)
+#     ]))
+#     elements.append(table)
+
+#     elements.append(Spacer(1, 12))
+
+#     # Risk
+#     elements.append(Paragraph("Risk Indicators", styles['Heading2']))
+#     for k, v in result.risk_indicators.items():
+#         elements.append(Paragraph(f"{k}: {v}", styles['Normal']))
+
+#     elements.append(Spacer(1, 12))
+
+#     # Behaviour
+#     elements.append(Paragraph("Behaviour Summary", styles['Heading2']))
+#     for item in result.behaviour_summary:
+#         elements.append(Paragraph(f"- {item}", styles['Normal']))
+
+#     doc.build(elements)
+
+
+def generate_pdf_report(result: AnalysisResult, file_obj):
+    doc = SimpleDocTemplate(file_obj)
+
+# -----------------------------
+# Endpoint
+# -----------------------------
+
+@app.post("/analyze")
+async def analyze(file: UploadFile = File(...),include_transactions: bool = False,download_pdf: bool = True):
+    # -----------------------------
+    # Validate file
+    # -----------------------------
+    if file.content_type != "application/pdf":
+        raise HTTPException(status_code=400, detail="Upload a PDF file")
+
+    pdf_bytes = await file.read()
+
+    # -----------------------------
+    # Extract & parse
+    # -----------------------------
+    lines = extract_lines(pdf_bytes)
+    txns = parse_capitec(lines)
+
+    if not txns:
+        raise HTTPException(status_code=422, detail="Could not parse transactions")
+
+    # -----------------------------
+    # Analysis
+    # -----------------------------
+    fees = extract_fees(lines)
+
+    period = {
+        "from": txns[0].txn_date.isoformat(),
+        "to": txns[-1].txn_date.isoformat()
+    }
+
+    income_profile = detect_income(txns)
+    expense_profile = {"by_subcategory": expense_breakdown(txns)}
+    behaviour_summary = behaviour(txns, fees)
+
+    # -----------------------------
+    # Simple scoring model
+    # -----------------------------
+    score = 100
+
+    if fees > 1000:
+        score -= 10
+
+    if any("Spending exceeds income" in b for b in behaviour_summary):
+        score -= 30
+
+    score = max(score, 0)
+
+    if score >= 75:
+        risk_level = "LOW"
+    elif score >= 50:
+        risk_level = "MEDIUM"
+    else:
+        risk_level = "HIGH"
+
+    # -----------------------------
+    # Build result
+    # -----------------------------
+    result = AnalysisResult(
+        period=period,
+        transactions_count=len(txns),
+        income_profile=income_profile,
+        expense_profile=expense_profile,
+        risk_indicators={
+            "total_fees": fees,
+            "risk_level": risk_level
+        },
+        scores={
+            "credit_score": score
+        },
+        behaviour_summary=behaviour_summary,
+        categorized_transactions=txns if include_transactions else None
+    )
+
+    # -----------------------------
+    # Return PDF if requested
+    # -----------------------------
+    if download_pdf:
+        buffer = io.BytesIO()
+        generate_pdf_report(result, buffer)
+        buffer.seek(0)
+
+        return StreamingResponse(buffer,media_type="application/pdf",
+            headers={"Content-Disposition": "attachment; filename=credit_report.pdf"})
+
+    # -----------------------------
+    # Default: return JSON
+    # -----------------------------
+    return result
+# @app.post("/analyze", response_model=AnalysisResult)
+# async def analyze(file: UploadFile = File(...), include_transactions: bool = False):
+#     if file.content_type != "application/pdf":
+#         raise HTTPException(400, "Upload a PDF")
+
+#     pdf_bytes = await file.read()
+#     lines = extract_lines(pdf_bytes)
+
+#     txns = parse_capitec(lines)
+
+#     if not txns:
+#         raise HTTPException(422, "Could not parse transactions")
+
+#     summary = extract_summary(lines)
+#     fees = extract_fees(lines)
+
+#     period = {
+#         "from": txns[0].txn_date.isoformat(),
+#         "to": txns[-1].txn_date.isoformat()
+#     }
+
+#     result = AnalysisResult(
+#         period=period,
+#         transactions_count=len(txns),
+#         income_profile=detect_income(txns),
+#         expense_profile={"by_subcategory": expense_breakdown(txns)},
+#         risk_indicators={"total_fees": fees},
+#         scores={},
+#         behaviour_summary=behaviour(txns, fees),
+#         categorized_transactions=txns if include_transactions else None
+#     )
+
+#     # Generate PDF
+#     file_path = "/mnt/data/credit_report.pdf"
+#     generate_pdf_report(result, file_path)
+
+#     return result
+
+
+# @app.post("/analyze")
+#  async def analyze( file: UploadFile = File(...),
+#     include_transactions: bool = False,
+#     download_pdf: bool = False):
+#     if file.content_type != "application/pdf":
+#         raise HTTPException(400, "Upload a PDF")
+
+#     pdf_bytes = await file.read()
+#     lines = extract_lines(pdf_bytes)
+
+#     txns = parse_capitec(lines)
+
+#     if not txns:
+#         raise HTTPException(422, "Could not parse transactions")
+
+#     summary = extract_summary(lines)
+#     fees = extract_fees(lines)
+
+#     period = {
+#         "from": txns[0].txn_date.isoformat(),
+#         "to": txns[-1].txn_date.isoformat()
+#     }
+
+#     result = AnalysisResult(
+#         period=period,
+#         transactions_count=len(txns),
+#         income_profile=detect_income(txns),
+#         expense_profile={"by_subcategory": expense_breakdown(txns)},
+#         risk_indicators={"total_fees": fees},
+#         scores={},
+#         behaviour_summary=behaviour(txns, fees),
+#         categorized_transactions=txns if include_transactions else None
+#     )
+
+#     #  Generate PDF in memory
+#     buffer = io.BytesIO()
+#     generate_pdf_report(result, buffer)
+#     buffer.seek(0)
+
+#     return StreamingResponse(
+#         buffer,
+#         media_type="application/pdf",
+#         headers={"Content-Disposition": "attachment; filename=credit_report.pdf"}
+#     )
+# @app.post("/files/")
+# async def create_file(file: Annotated[bytes, File()]):
+#     return {"file_size": len(file)}
+
+
+# @app.post("/uploadfile/")
+# async def create_upload_file(file: UploadFile):
+#     return {"filename": file.filename}
 
